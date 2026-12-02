@@ -104,7 +104,10 @@ jobs:
             echo "⚠️ 无 xvfb-run，退回无头模式（GLaDOS 可能失败）"
             python checkin.py 2>&1 | tee checkin_output.txt
           fi
-        timeout-minutes: 4
+        # GLaDOS 走官方页面：等 Turnstile（≤120s）+ 点击后等结果（≤120s），
+        # 再算上页面加载，正常 2~4 分钟。给到 8 分钟，宁可这步失败留日志，
+        # 也不要整 job 被 cancelled（cancelled 的 job 不留日志）。
+        timeout-minutes: 8
 
       - name: 检查下午免签
         id: skip_check
