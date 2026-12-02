@@ -506,7 +506,10 @@ def browser_checkin(cookie_header, expected_email,
                             # AutomationControlled 特征，否则 Cloudflare 的
                             # 挑战平台直接 401，Turnstile 永不放行。
                             ignore_default_args=['--enable-automation'],
-                            args=['--disable-blink-features=AutomationControlled'],
+                            # 窗口移到屏幕外：Turnstile 需要真实渲染（不能 headless），
+                            # 但挪出可视区域后就不会挡到你操作。
+                            args=['--disable-blink-features=AutomationControlled',
+                                  '--window-position=-32000,-32000'],
                         )
                         ctx.add_init_script(STEALTH_SCRIPT)
                     except Exception as e:
@@ -563,7 +566,8 @@ def probe_turnstile(cookie_header, wait_seconds=60):
                         viewport={'width': 1600, 'height': 1000},
                         locale='zh-CN',
                         ignore_default_args=['--enable-automation'],
-                        args=['--disable-blink-features=AutomationControlled'],
+                        args=['--disable-blink-features=AutomationControlled',
+                              '--window-position=-32000,-32000'],
                     )
                 except Exception:
                     continue

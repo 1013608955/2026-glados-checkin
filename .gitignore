@@ -52,3 +52,4 @@ chrome_cookies_shadow.db
 _hl_*.py
 _hl_*/
 _glados_probe*
+_verify_*.py
