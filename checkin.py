@@ -366,10 +366,25 @@ class GLaDOS:
     def checkin(self):
         # Turnstile 要求「真实浏览器环境」：纯 requests 恒定返回
         # {"code":5,"reason":"turnstile"}（2026-11-19 实测：同 cookie、同出口 IP，
-        # 浏览器能过、纯 HTTP 不能过）。故签到优先走无头浏览器通道。
+        # 浏览器能过、纯 HTTP 不能过）。故签到优先走浏览器通道。
+        #
+        # 2026-12 站点改版：签到入口从顶栏挪进 Dashboard 的 Daily Punch 卡片，
+        # 旧的 CDP 手搓点击（glados_browser.py）找不到按钮，故改用 Playwright
+        # 走官方页面（browser_checkin.py，移植自上游 lankerr/2026-glados-checkin）。
         try:
-            import glados_browser
-            msg, ok = glados_browser.checkin(self.cookie)
+            import browser_checkin
+            # 身份校验邮箱：Secret 显式配置 > 状态接口实测值。
+            # 必须校验的原因：多账号场景下 Cookie 串号会把签到打到别人的账号。
+            expected = os.environ.get('GLADOS_EXPECTED_EMAIL', '').strip()
+            if not expected:
+                st = self.req('GET', '/api/user/status') or {}
+                expected = str((st.get('data') or {}).get('email') or '').strip()
+            msg, ok = browser_checkin.browser_checkin(
+                self.cookie,
+                expected_email=expected,
+                wait_seconds=int(os.environ.get('GLADOS_WAIT_SECONDS', '120')),
+                auto_click=os.environ.get('GLADOS_AUTO_CLICK', '1') != '0',
+            )
             self.checkin_msg, self.success = msg, ok
             if ok:
                 return

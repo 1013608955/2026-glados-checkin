@@ -36,6 +36,13 @@ jobs:
       SMAI_USER_ID: ${{ secrets.SMAI_USER_ID }}
       SMAI_REFRESH: ${{ secrets.SMAI_REFRESH }}
       REPO_PAT: ${{ secrets.REPO_PAT }}
+      # GLaDOS 走官方页面签到（browser_checkin.py）：
+      # EXPECTED_EMAIL 用于身份校验，避免 Cookie 串号签到到别人的账号。
+      GLADOS_EXPECTED_EMAIL: ${{ secrets.GLADOS_EXPECTED_EMAIL }}
+      # 点击签到入口后等待 Turnstile + 提交结果的预算（秒）。
+      GLADOS_WAIT_SECONDS: '120'
+      # 1=自动点击签到入口（默认）；0=只打开页面等人工点。
+      GLADOS_AUTO_CLICK: '1'
 
     steps:
       - name: 检出代码
@@ -48,7 +55,10 @@ jobs:
           cache: 'pip'
 
       - name: 安装依赖
-        run: pip install -r requirements.txt
+        run: |
+          pip install -r requirements.txt
+          # Playwright 驱动真实 Chromium 走 GLaDOS 官方签到页（过 Turnstile 必需）。
+          python -m playwright install --with-deps chromium
 
       - name: 恢复签到状态缓存
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -70,7 +80,8 @@ jobs:
 
       - name: 安装 Xvfb（GLaDOS 需要「有头」浏览器过 Turnstile）
         # 无头模式下 Turnstile 不渲染交互框，必须给它一个虚拟显示。
-        # 安装失败不阻断：glados_browser 会退回无头模式（签到可能失败，其余平台照常）。
+        # 安装失败不阻断：browser_checkin 会尝试 chrome/msedge 通道，
+        # 都起不来时签到失败但其余平台照常。
         continue-on-error: true
         timeout-minutes: 2
         run: |
@@ -93,7 +104,10 @@ jobs:
             echo "⚠️ 无 xvfb-run，退回无头模式（GLaDOS 可能失败）"
             python checkin.py 2>&1 | tee checkin_output.txt
           fi
-        timeout-minutes: 4
+        # GLaDOS 走官方页面：等 Turnstile（≤120s）+ 点击后等结果（≤120s），
+        # 再算上页面加载，正常 2~4 分钟。给到 8 分钟，宁可这步失败留日志，
+        # 也不要整 job 被 cancelled（cancelled 的 job 不留日志）。
+        timeout-minutes: 8
 
       - name: 检查下午免签
         id: skip_check
