@@ -881,7 +881,14 @@ def main():
         return
 
     # ========== GLaDOS ==========
-    if glados_cookies:
+    # CI 里跑不动：GitHub 数据中心 IP 被 Cloudflare 重点盯防，Turnstile 不放行
+    # （2026-12-02 实测 27 轮/120s 全部失败）。改由本机定时任务跑
+    # （local_checkin_glados.py），CI 只负责 ikuuu / SMAI。
+    glados_enabled = os.environ.get('GLADOS_ENABLED', '1') != '0'
+    if glados_cookies and not glados_enabled:
+        results.append("### 🖥️ GLaDOS\n本机任务负责（CI 已跳过）")
+        g_success, g_total = 0, 0
+    elif glados_cookies:
         units = []
         for i, ck in enumerate(glados_cookies):
             g = GLaDOS(ck)

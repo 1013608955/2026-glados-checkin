@@ -49,6 +49,31 @@ SESSION_COOKIE_NAMES = ('gld:sess', 'gld:sess.sig', 'koa:sess', 'koa:sess.sig')
 # 变为 "Checkin"。顺序很重要——先拿 token，按钮才会启用。
 BUTTON_TEXTS = ('Checkin', 'Check in', 'Check-in', 'Punch', 'Verify', '签到')
 
+def _already_checked_in(context, base):
+    """查积分流水判断今天（北京时区）是否已签到。
+
+    为什么必须先查：当天已签到后，官网 Daily Punch 不再发起 Turnstile 挑战，
+    页面也就不再有 token —— 这时若还去等 token，只会白白超时并把
+    「已签到」误报成「挑战未通过」（2026-12-02 踩过这个坑）。
+    返回 (是否已签到, 今日获得积分或 None)。
+    """
+    try:
+        from datetime import datetime, timedelta, timezone
+        today = datetime.now(timezone(timedelta(hours=8))).strftime('%Y-%m-%d')
+        r = context.request.get(base + '/api/user/points', timeout=20000)
+        if r.status != 200:
+            return False, None
+        for row in (r.json().get('history') or []):
+            if (row.get('business') == 'system:checkin'
+                    and str(row.get('detail') or '') == today):
+                try:
+                    return True, float(row.get('change') or 0)
+                except Exception:
+                    return True, None
+    except Exception:
+        pass
+    return False, None
+
 # 反自动化检测：Cloudflare 会读 navigator.webdriver 等指纹。
 # 不加这些，挑战平台直接回 401，Turnstile 永远不给 token。
 STEALTH_SCRIPT = """
@@ -380,6 +405,13 @@ def _attempt(context, page, cookie, expected_email, marker,
     email = str(data.get('email') or '')
     if expected_email and email.lower() != expected_email.lower():
         return f'账号不匹配：Cookie 属于 {email}，期望 {expected_email}', False
+    # 先查今天是否已签到：已签到时官网不再发起 Turnstile 挑战，页面没有
+    # token，硬等只会超时并把「已签到」误报成失败（2026-12-02 踩过）。
+    already, today_pts = _already_checked_in(context, base)
+    if already:
+        pts = f'+{today_pts:.0f}' if today_pts else '已入账'
+        return f'今日已签到（积分 {pts}），无需重复提交', True
+
     # 关键顺序（2026-12-01 实测）：Turnstile 先给 token，按钮才从
     # "Verification required"(disabled) 变成 "Checkin"(enabled)。
     # 所以必须先等 token，再点按钮；反过来点会一直 disabled 超时。
@@ -502,3 +534,61 @@ def browser_checkin(cookie_header, expected_email,
         return '已有另一个签到任务在运行', False
     except Exception as e:
         return f'{type(e).__name__}: {str(e)[:120]}', False
+
+
+def probe_turnstile(cookie_header, wait_seconds=60):
+    """只探测 Turnstile 能否放行，不提交签到（用于排查出口 IP 信誉）。
+
+    返回 True 表示拿到 token（说明当前出口在这个页面上是可信的）。
+    注意：必须用有头模式——headless 下 Turnstile 不渲染交互框，永远拿不到 token。
+    """
+    base = DOMAINS[0]
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception:
+        _log('  未安装 playwright')
+        return False
+
+    try:
+        with tempfile.TemporaryDirectory(prefix='glados-probe-') as profile, \
+                sync_playwright() as pw:
+            for channel in BROWSER_CHANNELS:
+                try:
+                    # 必须 headless=False：无头下 Turnstile 不渲染交互框，拿不到 token
+                    ctx = pw.chromium.launch_persistent_context(
+                        user_data_dir=profile,
+                        channel=channel,
+                        headless=False,
+                        service_workers='block',
+                        viewport={'width': 1600, 'height': 1000},
+                        locale='zh-CN',
+                        ignore_default_args=['--enable-automation'],
+                        args=['--disable-blink-features=AutomationControlled'],
+                    )
+                except Exception:
+                    continue
+                try:
+                    ctx.add_init_script(STEALTH_SCRIPT)
+                    ctx.add_cookies(parse_cookie_header(cookie_header, base))
+                    page = ctx.new_page()
+                    # 已签到就先返回，别拿「等不到 token」当失败
+                    already, _ = _already_checked_in(ctx, base)
+                    if already:
+                        _log('  probe: 今日已签到，官网不会再发起挑战')
+                        return True
+                    page.goto(base + CHECKIN_PAGE_PATH,
+                              wait_until='domcontentloaded', timeout=75000)
+                    token = _wait_turnstile_token(page, wait_seconds)
+                    _log(f'  probe: token={"有" if token else "无"}')
+                    return bool(token)
+                except Exception as e:
+                    _log(f'  probe 异常：{type(e).__name__}: {str(e)[:80]}')
+                finally:
+                    try:
+                        ctx.close()
+                    except Exception:
+                        pass
+            return False
+    except Exception as e:
+        _log(f'  probe 失败：{type(e).__name__}: {str(e)[:80]}')
+        return False

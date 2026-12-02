@@ -47,3 +47,8 @@ smai_refresh_latest.txt
 cookie_live.txt
 chrome_cookies_live.db
 chrome_cookies_shadow.db
+
+# 本机 GLaDOS 排查 / 一次性脚本
+_hl_*.py
+_hl_*/
+_glados_probe*
