@@ -458,13 +458,18 @@ def browser_checkin(cookie_header, expected_email,
                 last_err = None
                 for channel in BROWSER_CHANNELS:
                     try:
+                        # 出口 IP：GitHub 数据中心 IP 会被 Cloudflare 重点盯防，
+                        # 配 GLADOS_PROXY 可走受信任出口（与当年 42w 的思路一致）。
+                        proxy_url = os.environ.get('GLADOS_PROXY', '').strip()
+                        if proxy_url:
+                            _log('  使用 GLADOS_PROXY 指定的出口')
                         ctx = pw.chromium.launch_persistent_context(
                             user_data_dir=profile,
                             channel=channel,
                             headless=False,
                             service_workers='block',
-                            viewport={'width': 1600, 'height': 1000},
                             locale='zh-CN',
+                            proxy={'server': proxy_url} if proxy_url else None,
                             # 反自动化检测：去掉 --enable-automation 并关闭
                             # AutomationControlled 特征，否则 Cloudflare 的
                             # 挑战平台直接 401，Turnstile 永不放行。
