@@ -45,7 +45,28 @@ DOMAINS = (
 SESSION_COOKIE_NAMES = ('gld:sess', 'gld:sess.sig', 'koa:sess', 'koa:sess.sig')
 
 # 签到入口的候选文案（站点文案改过几次，按优先级尝试）
-BUTTON_TEXTS = ('Check in', 'Check-in', 'Checkin', 'Punch', 'Verify', '验证', '签到')
+# 实测（2026-12-01）：Turnstile 通过后按钮文案由 "Verification required"
+# 变为 "Checkin"。顺序很重要——先拿 token，按钮才会启用。
+BUTTON_TEXTS = ('Checkin', 'Check in', 'Check-in', 'Punch', 'Verify', '签到')
+
+# 反自动化检测：Cloudflare 会读 navigator.webdriver 等指纹。
+# 不加这些，挑战平台直接回 401，Turnstile 永远不给 token。
+STEALTH_SCRIPT = """
+Object.defineProperty(navigator,'webdriver',{get:()=>undefined});
+Object.defineProperty(navigator,'languages',{get:()=>['zh-CN','zh','en']});
+Object.defineProperty(navigator,'plugins',{get:()=>[1,2,3,4,5]});
+window.chrome = window.chrome || {runtime:{}};
+"""
+
+TOKEN_JS = """() => {
+    let t = null;
+    try { t = window.turnstile && window.turnstile.getResponse ? window.turnstile.getResponse() : null; } catch(e) {}
+    if (!t) {
+        const inp = document.querySelector('input[name=cf-turnstile-response]');
+        if (inp && inp.value) t = inp.value;
+    }
+    return t;
+}"""
 
 
 def _log(msg):
@@ -84,15 +105,26 @@ def _valid_cookie(header):
     names = [c['name'] for c in pairs]
     if len(names) != len(set(names)):
         return False
-    if any(n.startswith('koa:') for n in names):
-        return False
+    # 只要 gld:sess 这一对齐全就够；koa:sess 是站点一并下发的
+    # userId/expire 载体（真实浏览器请求里两者同时存在），不能因此拒绝。
     return all(any(c['name'] == n and c['value'] for c in pairs)
                for n in ('gld:sess', 'gld:sess.sig'))
+
+
+PENDING_TTL_HOURS = int(os.environ.get('GLADOS_PENDING_TTL_HOURS', '24'))
 
 
 class UnresolvedSubmission(Exception):
     """上一次提交结果不明，需要人工核对后才能继续。"""
 
+
+def _marker_expired(marker):
+    """pending 标记是否已超过保留期。签到每日重置，过期标记不该永久阻塞。"""
+    try:
+        age = time.time() - marker.stat().st_mtime
+    except OSError:
+        return True
+    return age > PENDING_TTL_HOURS * 3600
 
 @contextmanager
 def _exclusive_guard(expected_email):
@@ -110,6 +142,14 @@ def _exclusive_guard(expected_email):
         # 身份键：邮箱为空时用固定占位，保证解锁/加锁行为一致
         identity = (expected_email or 'default').strip().casefold().encode('utf-8')
         marker = root / ('pending-' + hashlib.sha256(identity).hexdigest())
+        if marker.exists() and _marker_expired(marker):
+            # 签到每天重置，超过 TTL 的「结果不明」已无意义；
+            # 否则一次超时会永久阻塞后续所有运行。
+            _log('  清理过期 pending 标记（上一次结果不明已超过保留期）')
+            try:
+                marker.unlink()
+            except OSError:
+                pass
         try:
             marker.lstat()
         except FileNotFoundError:
@@ -188,14 +228,27 @@ def _result_from_json(result):
 
 def _find_checkin_button(page):
     """在 Daily Punch 卡片里定位签到入口。返回可点击的 Locator 或 None。"""
-    # 1) 优先：按钮文案精确匹配
+    # 实测按钮清单里还混有 Exchange / Stake 50 Points / Need 210 more 等，
+    # 必须排除，否则会点错到别的卡片。
+    EXCLUDE = ('exchange', 'stake', 'need ', 'all systems', 'verification')
+
+    def _ok_btn(el):
+        try:
+            if not el.is_visible() or el.is_disabled():
+                return False
+            txt = (el.inner_text() or '').strip().lower()
+            if not txt:
+                return False
+            return not any(k in txt for k in EXCLUDE)
+        except Exception:
+            return False
+
     for text in BUTTON_TEXTS:
         try:
             loc = page.get_by_role('button', name=re.compile(text, re.I))
-            n = loc.count()
-            for i in range(n):
+            for i in range(loc.count()):
                 el = loc.nth(i)
-                if el.is_visible():
+                if _ok_btn(el):
                     return el
         except Exception:
             pass
@@ -223,12 +276,47 @@ def _find_checkin_button(page):
     return None
 
 def _turnstile_token(page):
+    """读 Turnstile token：优先官方 API，回退到隐藏 input。"""
     try:
-        return page.evaluate(
-            "() => (window.turnstile && window.turnstile.getResponse) "
-            "? window.turnstile.getResponse() : null")
+        return page.evaluate(TOKEN_JS)
     except Exception:
         return None
+
+
+def _human_wiggle(page, rounds=5):
+    """制造真人鼠标轨迹。Cloudflare 会据此判定是否机器人：
+    完全没有鼠标活动时 Turnstile 常常迟迟不放行。"""
+    try:
+        for k in range(rounds):
+            page.mouse.move(200 + k * 120, 300 + k * 40)
+            page.wait_for_timeout(160)
+            page.mouse.move(400 + k * 90, 500 - k * 30)
+            page.wait_for_timeout(200)
+    except Exception:
+        pass
+
+
+def _wait_turnstile_token(page, wait_seconds):
+    """等 Turnstile 给出 token（拿到 token 签到按钮才会启用）。
+
+    实测节奏（2026-12-01，本机 Chrome）：
+      先静置 5s 让 widget 初始化 → 做一轮鼠标轨迹 → 通常 4s 内出 token。
+    """
+    token = _turnstile_token(page)
+    if token:
+        return token
+    deadline = time.time() + max(20, min(wait_seconds, 120))
+    attempt = 0
+    while time.time() < deadline:
+        _human_wiggle(page)
+        token = _turnstile_token(page)
+        if token:
+            return token
+        attempt += 1
+        if attempt % 3 == 0:
+            _log(f'  Turnstile 仍在验证中（第 {attempt} 轮）…')
+        page.wait_for_timeout(2500)
+    return None
 
 
 def _attempt(context, page, cookie, expected_email, marker,
@@ -247,6 +335,37 @@ def _attempt(context, page, cookie, expected_email, marker,
 
     page.on('response', on_response)
 
+    # 身份校验：先用 API 确认 Cookie 属于预期账号，避免串号签到。
+    # 放在导航之前，Cookie 失效时能快速失败，不用白等页面加载。
+    try:
+        st = context.request.get(base + '/api/user/status', timeout=20000)
+    except Exception as e:
+        return f'状态接口请求失败：{type(e).__name__}', False
+    if st.status != 200:
+        return f'状态接口 HTTP {st.status}（Cookie 可能已失效）', False
+    try:
+        data = st.json().get('data') or {}
+    except Exception:
+        return '状态接口返回非 JSON', False
+    email = str(data.get('email') or '')
+    if expected_email and email.lower() != expected_email.lower():
+        return f'账号不匹配：Cookie 属于 {email}，期望 {expected_email}', False
+
+    # 页面加载偶尔会慢（Cloudflare 前置校验 + SPA 首屏），给足预算并重试一次
+    loaded = False
+    for attempt in range(2):
+        try:
+            page.goto(base + CHECKIN_PAGE_PATH,
+                      wait_until='domcontentloaded', timeout=75000)
+            loaded = True
+            break
+        except Exception as e:
+            _log(f'  页面加载失败（第 {attempt + 1} 次）：{type(e).__name__}')
+    if not loaded:
+        return '签到页加载超时（网络或被 Cloudflare 前置拦截）', False
+    if urlsplit(page.url).path != CHECKIN_PAGE_PATH:
+        return f'签到页跳转异常：{page.url}', False
+
     # 身份校验：先用 API 确认 Cookie 属于预期账号，避免串号签到
     try:
         st = context.request.get(base + '/api/user/status', timeout=15000)
@@ -261,48 +380,34 @@ def _attempt(context, page, cookie, expected_email, marker,
     email = str(data.get('email') or '')
     if expected_email and email.lower() != expected_email.lower():
         return f'账号不匹配：Cookie 属于 {email}，期望 {expected_email}', False
-
-    page.goto(base + CHECKIN_PAGE_PATH, wait_until='domcontentloaded', timeout=45000)
-    if urlsplit(page.url).path != CHECKIN_PAGE_PATH:
-        return f'签到页跳转异常：{page.url}', False
-
-    # 等 SPA 渲染出 Daily Punch 卡片
-    try:
-        page.wait_for_function(
-            "() => document.body && document.body.innerText.includes('Punch')",
-            timeout=20000)
-    except Exception:
-        pass
-    page.wait_for_timeout(2500)
-
-    btn = _find_checkin_button(page)
-    if btn is None:
-        return ('页面未出现可点击的签到入口'
-                '（可能需人工登录或页面再次改版）'), False
-
-    if not auto_click:
+    # 关键顺序（2026-12-01 实测）：Turnstile 先给 token，按钮才从
+    # "Verification required"(disabled) 变成 "Checkin"(enabled)。
+    # 所以必须先等 token，再点按钮；反过来点会一直 disabled 超时。
+    if auto_click:
+        token = _wait_turnstile_token(page, wait_seconds)
+        if not token:
+            return '等待 Turnstile 放行超时（挑战未通过，可能是 IP 或指纹被标记）', False
+        _log('  Turnstile 已放行，准备点击签到入口')
+    else:
         _log(f'  已打开签到页，等待人工点击（{wait_seconds}s）…')
 
-    clicked = False
     deadline = time.time() + wait_seconds
+    clicked = False
     while time.time() < deadline:
         if captured:
             break
         if auto_click and not clicked:
+            btn = _find_checkin_button(page)
+            if btn is None:
+                return ('页面未出现可点击的签到入口'
+                        '（可能需人工登录或页面再次改版）'), False
             try:
                 marker.touch(exist_ok=True)
                 btn.click(timeout=8000)
                 clicked = True
-                _log('  已点击签到入口，等待 Turnstile 与提交结果…')
+                _log('  已点击签到入口，等待提交结果…')
             except Exception as e:
                 _log(f'  点击失败：{type(e).__name__}: {str(e)[:80]}')
-                # 重新定位一次（点击后 DOM 可能重排）
-                try:
-                    btn = _find_checkin_button(page)
-                except Exception:
-                    btn = None
-                if btn is None:
-                    return '签到入口点击后消失，可能需人工完成验证', False
         page.wait_for_timeout(1500)
 
     if not captured:
@@ -359,7 +464,14 @@ def browser_checkin(cookie_header, expected_email,
                             headless=False,
                             service_workers='block',
                             viewport={'width': 1600, 'height': 1000},
+                            locale='zh-CN',
+                            # 反自动化检测：去掉 --enable-automation 并关闭
+                            # AutomationControlled 特征，否则 Cloudflare 的
+                            # 挑战平台直接 401，Turnstile 永不放行。
+                            ignore_default_args=['--enable-automation'],
+                            args=['--disable-blink-features=AutomationControlled'],
                         )
+                        ctx.add_init_script(STEALTH_SCRIPT)
                     except Exception as e:
                         last_err = e
                         continue
